@@ -1,0 +1,13 @@
+build:
+  docker:
+    web: Dockerfile
+  config:
+    MONGODB_URI: ${MONGODB_URI}
+    JWT_SECRET_KEY: ${JWT_SECRET_KEY}
+    JWT_ALGORITHM: HS256
+    JWT_ACCESS_TOKEN_EXPIRE_MINUTES: '30'
+    PYTHONUNBUFFERED: '1'
+    PYTHONPATH: /app/backend
+
+run:
+  web: uvicorn backend.server:app --host=0.0.0.0 --port=${PORT:-8000}

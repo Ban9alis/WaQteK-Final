@@ -1,8 +1,9 @@
-from fastapi import FastAPI, APIRouter, Depends, HTTPException, status
+from fastapi import FastAPI, APIRouter, Depends, HTTPException, status, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
+from typing import Optional, List, Dict, Any
 import os
 import logging
 from pathlib import Path
@@ -235,8 +236,16 @@ async def log_audit(user_id: str, action: str, target_type: str, target_id: str,
     )
     await db.audit_logs.insert_one(audit_log.dict())
 
-# Authentication endpoints
-@api_router.post("/auth/login", response_model=Token)
+# Root level authentication endpoint
+@app.get("/auth/me")
+async def get_current_user_info(current_user: User = Depends(get_current_user)):
+    """Get current user information"""
+    user_data = await db.users.find_one({"email": current_user.email}, {"_id": 0, "password_hash": 0, "last_login": 0})
+    if not user_data:
+        raise HTTPException(status_code=404, detail="User not found")
+    return user_data
+
+@app.post("/auth/login", response_model=Token)
 async def login(user_credentials: UserLogin):
     user = await db.users.find_one({"email": user_credentials.email})
     if not user or not verify_password(user_credentials.password, user["password_hash"]):
@@ -266,6 +275,11 @@ async def login(user_credentials: UserLogin):
         "token_type": "bearer",
         "user_role": user["role"]
     }
+
+# API authentication endpoints
+@api_router.post("/auth/login", response_model=Token, include_in_schema=False)
+async def api_login(user_credentials: UserLogin):
+    return await login(user_credentials)
 
 class ChangePasswordRequest(BaseModel):
     current_password: str
@@ -485,13 +499,64 @@ async def get_employee(
         sick_days_remaining=3 - sick_days_used
     )
 
+@api_router.get("/me/leave-balance", response_model=dict)
+async def get_my_leave_balance(
+    current_user: User = Depends(get_current_user)
+):
+    """Get the current user's leave balance"""
+    # First try to get the employee record for the current user
+    employee = await db.employees.find_one({"email": current_user.email, "is_active": True})
+    if not employee:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Employee record not found"
+        )
+    
+    # Get the latest leave balance
+    leave_balance = await db.leave_balances.find_one(
+        {"employee_id": employee["id"]},
+        sort=[("year", -1), ("month", -1)]
+    )
+    
+    if not leave_balance:
+        # If no leave balance record exists, use the initial balance
+        current_balance = employee.get("initial_leave_balance", 0.0)
+    else:
+        current_balance = leave_balance.get("closing_balance", 0.0)
+    
+    # Get sick days used
+    sick_days = await db.sick_days.find_one({"employee_id": employee["id"]})
+    sick_days_used = sick_days.get("used_days", 0) if sick_days else 0
+    
+    return {
+        "employee_id": employee["id"],
+        "employee_name": employee["full_name"],
+        "current_leave_balance": current_balance,
+        "sick_days_used": sick_days_used,
+        "sick_days_remaining": 3 - sick_days_used  # Assuming 3 sick days per year
+    }
+
 @api_router.post("/leave/adjust/{employee_id}")
 async def adjust_leave_balance(
+    request: Request,
     employee_id: str,
-    adjustment: float,
-    reason: str,
+    adjustment: Optional[float] = None,
+    reason: Optional[str] = None,
     current_user: User = Depends(require_role([UserRole.ADMIN, UserRole.HR]))
 ):
+    # Check if request body has the adjustment data
+    content_type = request.headers.get('content-type', '')
+    if 'application/json' in content_type:
+        body = await request.json()
+        adjustment = body.get('adjustment', adjustment)
+        reason = body.get('reason', reason)
+    
+    # Validate required fields
+    if adjustment is None or reason is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Both adjustment and reason are required"
+        )
     # Validate adjustment amount - allow any increment of 0.1
     valid_adjustments = [round(x * 0.1, 1) for x in range(-50, 51)]  # -5.0 to 5.0 in 0.1 increments
     if round(adjustment, 1) not in valid_adjustments:
@@ -573,11 +638,20 @@ class LeaveAdjustmentRequest(BaseModel):
 
 @api_router.post("/leave/adjust/{employee_id}/body")
 async def adjust_leave_balance_body(
+    request: Request,
     employee_id: str,
-    request: LeaveAdjustmentRequest,
+    adjustment_request: LeaveAdjustmentRequest,
     current_user: User = Depends(require_role([UserRole.ADMIN, UserRole.HR]))
 ):
-    return await adjust_leave_balance(employee_id, request.adjustment, request.reason, current_user)
+    # This endpoint is kept for backward compatibility
+    # The main adjust_leave_balance function now handles both formats
+    return await adjust_leave_balance(
+        request=request,
+        employee_id=employee_id,
+        adjustment=adjustment_request.adjustment,
+        reason=adjustment_request.reason,
+        current_user=current_user
+    )
 
 # Leave Request endpoints
 @api_router.post("/leave-requests", response_model=dict)
@@ -695,8 +769,18 @@ async def update_leave_request(
     update_data: LeaveRequestUpdate,
     current_user: User = Depends(require_role([UserRole.ADMIN, UserRole.HR, UserRole.MANAGER]))
 ):
-    # Check if request exists
-    request = await db.leave_requests.find_one({"id": request_id})
+    from bson import ObjectId
+    
+    # First try to find by MongoDB _id
+    try:
+        request = await db.leave_requests.find_one({"_id": ObjectId(request_id)})
+    except:
+        request = None
+    
+    # If not found by _id, try by id field
+    if not request:
+        request = await db.leave_requests.find_one({"id": request_id})
+    
     if not request:
         raise HTTPException(status_code=404, detail="Leave request not found")
     
@@ -824,13 +908,15 @@ async def health_check():
 # Include router
 app.include_router(api_router)
 
-# CORS middleware
+# CORS middleware configuration
 app.add_middleware(
     CORSMiddleware,
+    allow_origins=["http://localhost:3000"],  # Frontend URL
     allow_credentials=True,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Accept"],
+    expose_headers=["Content-Length"],
+    max_age=600,
 )
 
 # Configure logging
@@ -846,4 +932,4 @@ async def shutdown_db_client():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8001)
+    uvicorn.run(app, host="0.0.0.0", port=8000)
