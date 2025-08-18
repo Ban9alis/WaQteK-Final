@@ -3,8 +3,78 @@ import { BrowserRouter, Routes, Route, Navigate, useNavigate } from 'react-route
 import axios from 'axios';
 import './App.css';
 
-const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
-const API = BACKEND_URL; // Remove /api since it's already included in the router prefix
+// Base configuration
+const API_BASE_URL = process.env.REACT_APP_BACKEND_URL || 'http://localhost:8000';
+
+// Create a single axios instance for all API calls
+const apiClient = axios.create({
+  baseURL: API_BASE_URL,
+  timeout: 10000,
+  headers: {
+    'Content-Type': 'application/json',
+    'Accept': 'application/json'
+  }
+});
+
+// Request interceptor to add /api prefix to all API requests except auth
+apiClient.interceptors.request.use(config => {
+  // Skip adding /api prefix for auth endpoints
+  if (!config.url.startsWith('/auth/')) {
+    config.url = `/api${config.url.startsWith('/') ? '' : '/'}${config.url}`;
+  }
+  // Add auth token if available
+  const token = localStorage.getItem('token');
+  if (token) {
+    config.headers.Authorization = `Bearer ${token}`;
+  }
+  return config;
+});
+
+// Request logger for API client
+apiClient.interceptors.request.use(config => {
+  console.log(`[API] ${config.method.toUpperCase()} ${config.url}`);
+  return config;
+});
+
+// Add request interceptor
+apiClient.interceptors.request.use(
+  config => {
+    console.log('[API] Request:', {
+      url: config.url,
+      method: config.method,
+      headers: config.headers,
+      data: config.data
+    });
+    return config;
+  },
+  error => {
+    console.error('[API] Request Error:', error);
+    return Promise.reject(error);
+  }
+);
+
+// Add response interceptor
+apiClient.interceptors.response.use(
+  response => {
+    console.log('[API] Response:', {
+      url: response.config.url,
+      status: response.status,
+      headers: response.headers,
+      data: response.data,
+      fullResponse: response
+    });
+    return response;
+  },
+  error => {
+    console.error('[API] Response Error:', {
+      message: error.message,
+      config: error.config,
+      response: error.response?.data,
+      status: error.response?.status
+    });
+    return Promise.reject(error);
+  }
+);
 
 // Auth Context
 const AuthContext = createContext();
@@ -26,6 +96,8 @@ const AuthProvider = ({ children }) => {
     const userRole = localStorage.getItem('userRole');
     
     if (token && userRole) {
+      // Set the token for authenticated requests
+      apiClient.defaults.headers.common['Authorization'] = `Bearer ${token}`;
       setUser({ token, role: userRole });
     }
     
@@ -34,12 +106,15 @@ const AuthProvider = ({ children }) => {
 
   const login = async (email, password) => {
     try {
-      const response = await axios.post(`${API}/api/auth/login`, { email, password });
+      // Use apiClient for login (handles /auth/ prefix automatically)
+      const response = await apiClient.post('/auth/login', { email, password });
       const { access_token, user_role } = response.data;
       
+      // Store user data in localStorage
       localStorage.setItem('token', access_token);
       localStorage.setItem('userRole', user_role);
       
+      // Update user state
       setUser({ token: access_token, role: user_role });
       
       return { success: true };
@@ -47,7 +122,7 @@ const AuthProvider = ({ children }) => {
       console.error('Login error:', error);
       return { 
         success: false, 
-        error: error.response?.data?.detail || error.message || 'Login failed' 
+        error: error.response?.data?.detail || 'Login failed. Please check your credentials and try again.' 
       };
     }
   };
@@ -162,10 +237,17 @@ const Sidebar = ({ currentPage, setCurrentPage, userRole }) => {
 };
 
 // Leave Balance Card Component
-const LeaveBalanceCard = ({ currentBalance = 20, monthsWorked = 10, leaveTaken = 5, sickDaysUsed = 1 }) => {
-  const totalEarned = 2 * monthsWorked;
-  const availableLeave = totalEarned - leaveTaken;
-  const progressPercentage = (availableLeave / totalEarned) * 100;
+const LeaveBalanceCard = ({ currentEmployee }) => {
+  if (!currentEmployee) {
+    return <div>Loading employee data...</div>;
+  }
+
+  const { current_leave_balance, sick_days_used = 0 } = currentEmployee;
+  const sickDaysRemaining = 3 - (sick_days_used || 0);
+  
+  // Calculate progress percentage (capped at 100%)
+  const maxLeaveBalance = 30; // Assuming 30 days is the maximum possible balance
+  const progressPercentage = Math.min((current_leave_balance / maxLeaveBalance) * 100, 100);
 
   return (
     <div className="bg-white rounded-xl shadow-sm p-6 w-80">
@@ -194,7 +276,7 @@ const LeaveBalanceCard = ({ currentBalance = 20, monthsWorked = 10, leaveTaken =
               />
             </svg>
             <div className="absolute inset-0 flex items-center justify-center">
-              <span className="text-lg font-bold text-gray-800">{availableLeave}</span>
+              <span className="text-lg font-bold text-gray-800">{current_leave_balance}</span>
             </div>
           </div>
         </div>
@@ -202,7 +284,7 @@ const LeaveBalanceCard = ({ currentBalance = 20, monthsWorked = 10, leaveTaken =
       
       <div className="space-y-2">
         <div className="text-sm text-gray-600">
-          <span className="font-medium">Formula:</span> 2 × {monthsWorked} months - {leaveTaken} taken = {availableLeave} days
+          <span className="font-medium">Current Balance:</span> {current_leave_balance} days available
         </div>
         
         <div className="flex items-center justify-between pt-2 border-t border-gray-200">
@@ -210,11 +292,11 @@ const LeaveBalanceCard = ({ currentBalance = 20, monthsWorked = 10, leaveTaken =
           <div className="flex items-center">
             <span 
               className="text-lg cursor-pointer" 
-              title={`${sickDaysUsed}/3 used`}
+              title={`${sick_days_used || 0}/3 used`}
             >
               💊
             </span>
-            <span className="text-sm text-gray-600 ml-2">{sickDaysUsed}/3</span>
+            <span className="text-sm text-gray-600 ml-2">{sickDaysRemaining}/3 remaining</span>
           </div>
         </div>
       </div>
@@ -299,28 +381,45 @@ const EmployeeTable = ({ employees, onEmployeeClick, onAddEmployee }) => {
 // Employee Leave Balance Component
 const EmployeeLeaveBalanceContent = ({ currentEmployee }) => {
   const [leaveHistory, setLeaveHistory] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const token = localStorage.getItem('token');
+  const navigate = useNavigate();
 
   useEffect(() => {
-    // Mock leave history - in real app would fetch from API
-    setLeaveHistory([
-      {
-        id: '1',
-        type: 'Annual Leave',
-        days: 2.0,
-        date: '2025-01-05',
-        status: 'Approved',
-        reason: 'Family vacation'
-      },
-      {
-        id: '2',
-        type: 'Sick Leave',
-        days: 0.5,
-        date: '2025-01-03',
-        status: 'Approved',
-        reason: 'Medical appointment'
+    const fetchLeaveHistory = async () => {
+      try {
+        setLoading(true);
+        const response = await apiClient.get('/leave-requests/my-requests', {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        
+        // Transform the response to match the expected format
+        const formattedHistory = response.data.map(request => ({
+          id: request.id,
+          type: request.leave_type,
+          days: request.days || 0,
+          date: new Date(request.start_date).toLocaleDateString(),
+          status: request.status.charAt(0).toUpperCase() + request.status.slice(1).toLowerCase(),
+          reason: request.reason || 'No reason provided'
+        }));
+        
+        setLeaveHistory(formattedHistory);
+      } catch (error) {
+        console.error('Error fetching leave history:', error);
+        setError('Failed to load leave history. Please try again later.');
+        
+        // If unauthorized, redirect to login
+        if (error.response?.status === 401) {
+          navigate('/login');
+        }
+      } finally {
+        setLoading(false);
       }
-    ]);
-  }, []);
+    };
+
+    fetchLeaveHistory();
+  }, [token, navigate]);
 
   if (!currentEmployee) {
     return <div className="text-center py-8">Loading employee data...</div>;
@@ -412,63 +511,91 @@ const EmployeeRequestLeaveContent = ({ currentEmployee }) => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const token = localStorage.getItem('token');
+  const navigate = useNavigate();
 
   // Fetch leave requests on component mount
   useEffect(() => {
     const fetchLeaveRequests = async () => {
       try {
         setLoading(true);
-        const response = await axios.get(`${API}/api/leave-requests/my-requests`, {
+        const response = await apiClient.get('/leave-requests/my-requests', {
           headers: { Authorization: `Bearer ${token}` }
         });
-        setLeaveRequests(response.data);
+        
+        // Format the response data to match the expected format
+        const formattedRequests = response.data.map(request => ({
+          ...request,
+          id: request.id.toString(),
+          start_date: new Date(request.start_date).toLocaleDateString(),
+          end_date: new Date(request.end_date).toLocaleDateString(),
+          status: request.status.charAt(0).toUpperCase() + request.status.slice(1).toLowerCase()
+        }));
+        
+        setLeaveRequests(formattedRequests);
       } catch (err) {
         console.error('Error fetching leave requests:', err);
         setError('Failed to load leave requests. Please try again later.');
+        
+        // If unauthorized, redirect to login
+        if (err.response?.status === 401) {
+          navigate('/login');
+        }
       } finally {
         setLoading(false);
       }
     };
 
-    fetchLeaveRequests();
-  }, [token]);
+    if (token) {
+      fetchLeaveRequests();
+    } else {
+      navigate('/login');
+    }
+  }, [token, navigate]);
 
   const quickRequestOptions = [
-    { days: 1, leave_type: 'Annual Leave', reason: 'Personal day off', icon: '🏠' },
-    { days: 0.5, leave_type: 'Sick Leave', reason: 'Medical appointment', icon: '🏥' },
-    { days: 2, leave_type: 'Annual Leave', reason: 'Weekend extension', icon: '🎉' },
-    { days: 3, leave_type: 'Annual Leave', reason: 'Short vacation', icon: '✈️' }
+    { days: 1, leave_type: 'Annual', reason: 'Personal day off', icon: '🏠' },
+    { days: 0.5, leave_type: 'Sick', reason: 'Medical appointment', icon: '🏥' },
+    { days: 2, leave_type: 'Annual', reason: 'Weekend extension', icon: '🎉' },
+    { days: 3, leave_type: 'Annual', reason: 'Short vacation', icon: '✈️' }
   ];
 
   const handleQuickRequest = async (option) => {
     try {
-      const today = new Date();
-      const endDate = new Date(today);
-      endDate.setDate(today.getDate() + option.days);
+      const startDate = new Date();
+      const endDate = new Date();
+      endDate.setDate(startDate.getDate() + option.days);
       
-      const newRequest = {
+      const requestData = {
         leave_type: option.leave_type,
-        start_date: today.toISOString(),
+        start_date: startDate.toISOString(),
         end_date: endDate.toISOString(),
         reason: option.reason
       };
-
-      await axios.post(
-        `${API}/api/leave-requests`,
-        newRequest,
-        { headers: { Authorization: `Bearer ${token}` }}
-      );
-
-      // Refresh the leave requests
-      const updatedRequests = await axios.get(`${API}/api/leave-requests/my-requests`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
       
-      setLeaveRequests(updatedRequests.data);
-      alert(`Leave request submitted successfully! (${option.days} days for ${option.reason})`);
-    } catch (err) {
-      console.error('Error submitting leave request:', err);
-      alert('Failed to submit leave request. Please try again.');
+      const response = await apiClient.post(
+        '/leave-requests',
+        requestData,
+        {
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${token}`
+          }
+        }
+      );
+      
+      // Add the new request to the list
+      const newRequest = {
+        ...response.data,
+        start_date: new Date(response.data.start_date).toLocaleDateString(),
+        end_date: new Date(response.data.end_date).toLocaleDateString(),
+        status: 'Pending'
+      };
+      
+      setLeaveRequests(prev => [newRequest, ...prev]);
+      alert('Leave request submitted successfully!');
+    } catch (error) {
+      console.error('Error submitting leave request:', error);
+      alert(`Failed to submit leave request: ${error.response?.data?.detail || error.message}`);
     }
   };
 
@@ -484,10 +611,10 @@ const EmployeeRequestLeaveContent = ({ currentEmployee }) => {
             <button
               key={index}
               onClick={() => handleQuickRequest(option)}
-              className="flex items-center p-4 bg-blue-50 hover:bg-blue-100 rounded-lg border border-blue-200 transition-colors group"
+              className="flex items-center p-4 bg-blue-50 hover:bg-blue-100 rounded-lg border border-blue-200 transition-colors group w-full text-left"
             >
               <div className="text-3xl mr-4">{option.icon}</div>
-              <div className="text-left">
+              <div>
                 <div className="font-semibold text-gray-900 group-hover:text-blue-600">
                   {option.days} day{option.days !== 1 ? 's' : ''} off
                 </div>
@@ -588,7 +715,7 @@ const EmployeeRequestLeaveContent = ({ currentEmployee }) => {
                     request.status === 'approved' ? 'bg-green-100 text-green-800' :
                     'bg-red-100 text-red-800'
                   }`}>
-                    {request.status.charAt(0).toUpperCase() + request.status.slice(1)}
+                    {request.status}
                   </span>
                 </div>
               </div>
@@ -607,42 +734,72 @@ const EmployeeRequestLeaveContent = ({ currentEmployee }) => {
 // Custom Leave Request Form
 const CustomLeaveRequestForm = ({ currentEmployee, onSubmit }) => {
   const [formData, setFormData] = useState({
-    days: 1,
-    reason: '',
+    leave_type: 'Annual',
     start_date: '',
-    end_date: ''
+    end_date: '',
+    reason: ''
   });
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const { user } = useAuth();
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
     
-    if (!formData.reason || !formData.start_date) {
+    // Basic validation
+    if (!formData.start_date || !formData.end_date || !formData.reason) {
       alert('Please fill in all required fields');
       return;
     }
-
-    const request = {
-      id: Date.now().toString(),
-      employee_name: currentEmployee?.full_name || 'Current User',
-      employee_email: currentEmployee?.email || 'user@waqtek.com',
-      days: formData.days,
-      reason: formData.reason,
-      start_date: formData.start_date,
-      end_date: formData.end_date,
-      status: 'Pending',
-      submitted_date: new Date().toLocaleDateString()
-    };
-
-    onSubmit(request);
-    alert('Custom leave request submitted successfully!');
     
-    // Reset form
-    setFormData({
-      days: 1,
-      reason: '',
-      start_date: '',
-      end_date: ''
-    });
+    try {
+      setIsSubmitting(true);
+      const token = localStorage.getItem('token');
+      
+      // Format dates for backend
+      const requestData = {
+        leave_type: formData.leave_type,
+        start_date: new Date(formData.start_date).toISOString(),
+        end_date: new Date(formData.end_date).toISOString(),
+        reason: formData.reason
+      };
+      
+      console.log('Submitting leave request:', requestData);
+      
+      // Submit the leave request
+      const response = await apiClient.post(
+        '/leave-requests',
+        requestData,
+        {
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${token}`
+          }
+        }
+      );
+      
+      console.log('Leave request response:', response.data);
+      
+      // Call the parent's onSubmit handler if provided
+      if (onSubmit) {
+        onSubmit(response.data);
+      }
+      
+      // Reset form
+      setFormData({
+        leave_type: 'Annual',
+        start_date: '',
+        end_date: '',
+        reason: ''
+      });
+      
+      alert('Leave request submitted successfully!');
+    } catch (error) {
+      console.error('Error submitting leave request:', error);
+      console.error('Error response:', error.response?.data);
+      alert(`Failed to submit leave request: ${error.response?.data?.detail || error.message}`);
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -650,17 +807,20 @@ const CustomLeaveRequestForm = ({ currentEmployee, onSubmit }) => {
       <div className="grid grid-cols-2 gap-4">
         <div>
           <label className="block text-sm font-medium text-gray-700 mb-1">
-            Number of Days
+            Leave Type
           </label>
-          <input
-            type="number"
-            value={formData.days}
-            onChange={(e) => setFormData({...formData, days: parseFloat(e.target.value)})}
+          <select
+            value={formData.leave_type}
+            onChange={(e) => setFormData({...formData, leave_type: e.target.value})}
             className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
-            min="0.5"
-            step="0.5"
             required
-          />
+          >
+            <option value="Annual">Annual Leave</option>
+            <option value="Sick">Sick Leave</option>
+            <option value="Unpaid">Unpaid Leave</option>
+            <option value="Maternity">Maternity Leave</option>
+            <option value="Paternity">Paternity Leave</option>
+          </select>
         </div>
         
         <div>
@@ -672,6 +832,22 @@ const CustomLeaveRequestForm = ({ currentEmployee, onSubmit }) => {
             value={formData.start_date}
             onChange={(e) => setFormData({...formData, start_date: e.target.value})}
             className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
+            min={new Date().toISOString().split('T')[0]}
+            required
+          />
+        </div>
+        
+        <div>
+          <label className="block text-sm font-medium text-gray-700 mb-1">
+            End Date
+          </label>
+          <input
+            type="date"
+            value={formData.end_date}
+            onChange={(e) => setFormData({...formData, end_date: e.target.value})}
+            className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
+            min={formData.start_date || new Date().toISOString().split('T')[0]}
+            disabled={!formData.start_date}
             required
           />
         </div>
@@ -691,12 +867,36 @@ const CustomLeaveRequestForm = ({ currentEmployee, onSubmit }) => {
         />
       </div>
 
-      <div className="flex justify-end">
+      <div className="flex justify-end space-x-3">
+        <button
+          type="button"
+          onClick={() => {
+            setFormData({
+              leave_type: 'Annual',
+              start_date: '',
+              end_date: '',
+              reason: ''
+            });
+          }}
+          className="px-4 py-2 border border-gray-300 rounded-lg text-gray-700 hover:bg-gray-50 transition-colors"
+          disabled={isSubmitting}
+        >
+          Clear
+        </button>
         <button
           type="submit"
-          className="bg-blue-500 hover:bg-blue-600 text-white px-6 py-2 rounded-lg transition-colors"
+          className="bg-blue-500 hover:bg-blue-600 text-white px-6 py-2 rounded-lg transition-colors flex items-center"
+          disabled={isSubmitting}
         >
-          Submit Request
+          {isSubmitting ? (
+            <>
+              <svg className="animate-spin -ml-1 mr-2 h-4 w-4 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+              </svg>
+              Submitting...
+            </>
+          ) : 'Submit Request'}
         </button>
       </div>
     </form>
@@ -743,8 +943,8 @@ const LeaveChatbot = ({ isOpen, onClose, token }) => {
 
       console.log('Sending message with token:', authToken?.substring(0, 10) + '...'); // Log partial token for security
       
-      const response = await axios.post(
-        `${API}/chat`,
+      const response = await apiClient.post(
+        '/chat',
         { message: inputText },
         {
           headers: {
@@ -831,7 +1031,7 @@ const LeaveChatbot = ({ isOpen, onClose, token }) => {
               {message.sender === 'bot' && (
                 <div className="absolute -left-2 -top-2 bg-indigo-600 rounded-full p-1.5 shadow-md">
                   <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4 text-white" viewBox="0 0 20 20" fill="currentColor">
-                    <path fillRule="evenodd" d="M11.3 1.046A1 1 0 0112 2v5h4a1 1 0 01.82 1.573l-7 10a1 1 0 01-1.64 0l-7-10A1 1 0 014 7h4V2a1 1 0 01.7-.954l2.6.8z" clipRule="evenodd" />
+                    <path fillRule="evenodd" d="M11.3 1.046A1 1 0 0112 2v5h4a1 1 0 01.82 1.573l-7 10a1 1 0 01-1.64 0l-7-10A1 1 0 014 7h4V2a1 1 0 01.7-.954l2.6.8z" />
                   </svg>
                 </div>
               )}
@@ -1291,7 +1491,7 @@ const SettingsContent = ({ userRole }) => {
 
                 try {
                   const token = localStorage.getItem('token');
-                  await axios.post(
+                  await apiClient.post(
                     `${process.env.REACT_APP_BACKEND_URL}/api/auth/change-password`,
                     { current_password: currentPassword, new_password: newPassword },
                     {
@@ -1432,17 +1632,20 @@ const StatsCard = ({ title, value, icon, color = 'blue', onClick }) => {
 };
 
 // Pending Requests Modal Component
-const PendingRequestsModal = ({ isOpen, onClose, requests = [] }) => {
+const PendingRequestsModal = ({ isOpen, onClose, requests = [], onApprove, onReject }) => {
   if (!isOpen) return null;
 
-  // Mock data - replace with actual API call
-  const mockRequests = [
-    { id: 1, employee: 'John Doe', type: 'Annual Leave', startDate: '2025-08-20', endDate: '2025-08-25', status: 'Pending' },
-    { id: 2, employee: 'Jane Smith', type: 'Sick Leave', startDate: '2025-08-18', endDate: '2025-08-19', status: 'Pending' },
-    { id: 3, employee: 'Mike Johnson', type: 'Unpaid Leave', startDate: '2025-09-01', endDate: '2025-09-05', status: 'Pending' },
-  ];
+  const handleApprove = (requestId) => {
+    if (window.confirm('Are you sure you want to approve this leave request?')) {
+      onApprove(requestId);
+    }
+  };
 
-  const requestsToShow = requests.length > 0 ? requests : mockRequests;
+  const handleReject = (requestId) => {
+    onReject(requestId);
+  };
+
+  const displayRequests = requests;
 
   return (
     <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
@@ -1472,20 +1675,30 @@ const PendingRequestsModal = ({ isOpen, onClose, requests = [] }) => {
                 </tr>
               </thead>
               <tbody className="bg-white divide-y divide-gray-200">
-                {requestsToShow.map((request) => (
+                {displayRequests.map((request) => (
                   <tr key={request.id} className="hover:bg-gray-50">
                     <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">{request.employee}</td>
                     <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{request.type}</td>
                     <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{request.startDate}</td>
                     <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{request.endDate}</td>
-                    <td className="px-6 py-4 whitespace-nowrap">
+                    <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
                       <span className="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-yellow-100 text-yellow-800">
                         {request.status}
                       </span>
                     </td>
                     <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
-                      <button className="text-green-600 hover:text-green-900 mr-4">Approve</button>
-                      <button className="text-red-600 hover:text-red-900">Reject</button>
+                      <button
+                        onClick={() => handleApprove(request.id)}
+                        className="text-green-600 hover:text-green-900 mr-4"
+                      >
+                        Approve
+                      </button>
+                      <button
+                        onClick={() => handleReject(request.id)}
+                        className="text-red-600 hover:text-red-900"
+                      >
+                        Reject
+                      </button>
                     </td>
                   </tr>
                 ))}
@@ -1620,6 +1833,7 @@ const Dashboard = () => {
   useEffect(() => {
     if (user.role === 'hr' || user.role === 'admin' || user.role === 'manager') {
       fetchEmployees();
+      fetchCurrentEmployeeData(); // Also fetch current employee data for admins/HR/managers
     } else if (user.role === 'employee') {
       fetchCurrentEmployeeData();
     } else {
@@ -1630,8 +1844,8 @@ const Dashboard = () => {
   const fetchEmployees = async () => {
     try {
       const token = localStorage.getItem('token');
-      console.log('Fetching employees from:', `${API}/api/employees`);
-      const response = await axios.get(`${API}/api/employees`, {
+      console.log('Fetching employees from: /employees');
+      const response = await apiClient.get('/employees', {
         headers: { Authorization: `Bearer ${token}` }
       });
       console.log('Employees data:', response.data);
@@ -1654,94 +1868,265 @@ const Dashboard = () => {
   
   const fetchPendingRequests = async () => {
     try {
-      // This is a mock implementation - replace with actual API call
-      // const token = localStorage.getItem('token');
-      // const response = await axios.get(`${API}/leave-requests?status=pending`, {
-      //   headers: { Authorization: `Bearer ${token}` }
-      // });
-      // setPendingRequests(response.data);
+      const token = localStorage.getItem('token');
+      console.log('Fetching pending leave requests...');
+      const response = await apiClient.get('/leave-requests', {
+        params: { status: 'pending' },
+        headers: { Authorization: `Bearer ${token}` }
+      });
       
-      // Mock data for demonstration
-      setPendingRequests([
-        { id: 1, employee: 'John Doe', type: 'Annual Leave', startDate: '2025-08-20', endDate: '2025-08-25', status: 'Pending' },
-        { id: 2, employee: 'Jane Smith', type: 'Sick Leave', startDate: '2025-08-18', endDate: '2025-08-19', status: 'Pending' },
-        { id: 3, employee: 'Mike Johnson', type: 'Unpaid Leave', startDate: '2025-09-01', endDate: '2025-09-05', status: 'Pending' },
-      ]);
+      console.log('Pending leave requests:', response.data);
+      // Map the backend response to the expected frontend format
+      const formattedRequests = response.data.map(request => ({
+        id: request.id,
+        employee: request.employee_name,
+        type: request.leave_type,
+        startDate: new Date(request.start_date).toISOString().split('T')[0],
+        endDate: new Date(request.end_date).toISOString().split('T')[0],
+        status: request.status,
+        reason: request.reason,
+        originalData: request // Keep original data for reference
+      }));
+      
+      setPendingRequests(formattedRequests);
     } catch (error) {
       console.error('Error fetching pending requests:', error);
     }
   };
-  
+
   const handleApproveRequest = async (requestId) => {
     try {
-      // This is a mock implementation - replace with actual API call
-      // const token = localStorage.getItem('token');
-      // await axios.put(`${API}/leave-requests/${requestId}/approve`, {}, {
-      //   headers: { Authorization: `Bearer ${token}` }
-      // });
+      const token = localStorage.getItem('token');
+      const request = pendingRequests.find(req => req.id === requestId);
+      
+      if (!request) {
+        throw new Error('Leave request not found');
+      }
+      
+      console.log('Approving request:', requestId);
+      const url = `/leave-requests/${requestId}`;
+      console.log('Sending to:', url);
+      console.log('With token:', token ? 'Token exists' : 'No token found');
+      
+      // Update the leave request status using the configured apiClient
+      const response = await apiClient.put(
+        url,
+        { 
+          status: 'approved',
+          comments: 'Approved by HR'
+        },
+        { 
+          headers: { 
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${token}`
+          } 
+        }
+      );
+      
+      console.log('Approve response:', response);
       
       // Update local state
-      setPendingRequests(pendingRequests.filter(req => req.id !== requestId));
-      alert('Leave request approved successfully!');
+      setPendingRequests(prev => prev.filter(req => req.id !== requestId));
+      alert(response.data.message || 'Leave request approved successfully!');
     } catch (error) {
       console.error('Error approving request:', error);
-      alert('Failed to approve leave request. Please try again.');
+      console.error('Error response:', error.response?.data);
+      alert(`Failed to approve leave request: ${error.response?.data?.detail || error.message}`);
     }
   };
   
   const handleRejectRequest = async (requestId) => {
     try {
-      // This is a mock implementation - replace with actual API call
-      // const token = localStorage.getItem('token');
-      // await axios.put(`${API}/leave-requests/${requestId}/reject`, {}, {
-      //   headers: { Authorization: `Bearer ${token}` }
-      // });
+      const token = localStorage.getItem('token');
+      const request = pendingRequests.find(req => req.id === requestId);
+      
+      if (!request) {
+        throw new Error('Leave request not found');
+      }
+      
+      const reason = window.prompt('Please enter the reason for rejection:');
+      if (!reason) return; // User cancelled
+      
+      console.log('Rejecting request:', requestId);
+      const url = `/leave-requests/${requestId}`;
+      console.log('Sending to:', url);
+      console.log('With token:', token ? 'Token exists' : 'No token found');
+      
+      // Update the leave request status using the configured apiClient
+      const response = await apiClient.put(
+        url,
+        { 
+          status: 'rejected',
+          comments: reason
+        },
+        { 
+          headers: { 
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${token}`
+          } 
+        }
+      );
+      
+      console.log('Reject response:', response);
       
       // Update local state
-      setPendingRequests(pendingRequests.filter(req => req.id !== requestId));
-      alert('Leave request rejected successfully!');
+      setPendingRequests(prev => prev.filter(req => req.id !== requestId));
+      alert(response.data.message || 'Leave request rejected successfully!');
     } catch (error) {
       console.error('Error rejecting request:', error);
-      alert('Failed to reject leave request. Please try again.');
+      console.error('Error response:', error.response?.data);
+      alert(`Failed to reject leave request: ${error.response?.data?.detail || error.message}`);
     }
   };
 
   const fetchCurrentEmployeeData = async () => {
+    console.log('[DEBUG] Starting fetchCurrentEmployeeData...');
+    let userResponse;
+    let userEmail;
+    
     try {
       const token = localStorage.getItem('token');
-      const userResponse = await axios.get(`${API}/auth/me`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
+      console.log('[DEBUG] Retrieved token from localStorage');
       
-      // Try to get employee data - if fails, create basic employee object
-      try {
-        const employeesResponse = await axios.get(`${API}/api/employees`, {
-          headers: { Authorization: `Bearer ${token}` }
-        });
-        const employee = employeesResponse.data.find(emp => emp.email === userResponse.data.email);
-        setCurrentEmployee(employee || {
-          full_name: "Employee User",
-          email: userResponse.data.email,
-          department: "N/A",
-          position: "Employee",
-          current_leave_balance: 20,
-          sick_days_used: 0,
-          sick_days_remaining: 3
-        });
-      } catch {
-        // Fallback employee data
-        setCurrentEmployee({
-          full_name: "Employee User",
-          email: userResponse.data.email,
-          department: "N/A",
-          position: "Employee",
-          current_leave_balance: 20,
-          sick_days_used: 0,
-          sick_days_remaining: 3
-        });
+      if (!token) {
+        const error = new Error('No authentication token found in localStorage');
+        console.error('[ERROR]', error.message);
+        throw error;
       }
+      
+      // Set the authorization header for all requests
+      apiClient.defaults.headers.common['Authorization'] = `Bearer ${token}`;
+      
+      console.log('[DEBUG] Fetching current user data from /auth/me...');
+      
+      try {
+        // First, get the current user's data from the auth/me endpoint
+        userResponse = await apiClient.get('/auth/me');
+        
+        console.log('[DEBUG] Auth/me response:', {
+          status: userResponse.status,
+          data: userResponse.data
+        });
+        
+        if (!userResponse?.data) {
+          const error = new Error('No data received from auth/me endpoint');
+          console.error('[ERROR]', error.message);
+          throw error;
+        }
+        
+        userEmail = userResponse.data.email?.toLowerCase();
+        if (!userEmail) {
+          throw new Error('Email not found in user data');
+        }
+        
+        console.log('Authenticated user email:', userEmail);
+        
+        // Default leave balance values
+        let leaveBalanceData = {
+          current_leave_balance: 0,
+          sick_days_used: 0,
+          sick_days_remaining: 3 // Default value from backend
+        };
+        
+        // Check if user has elevated access (admin, hr, manager)
+        const hasElevatedAccess = ['admin', 'hr', 'manager'].includes(
+          userResponse.data.role?.toLowerCase()
+        );
+        
+        if (hasElevatedAccess) {
+          try {
+            console.log('[DEBUG] User has elevated access, fetching full employee profile');
+            const employeeResponse = await apiClient.get('/employees/me', {
+              params: { include_leave_balance: true }
+            });
+            
+            if (employeeResponse.data) {
+              console.log('[DEBUG] Successfully fetched full employee profile');
+              setCurrentEmployee({
+                ...employeeResponse.data,
+                current_leave_balance: employeeResponse.data.current_leave_balance || 0,
+                sick_days_used: employeeResponse.data.sick_days_used || 0,
+                sick_days_remaining: employeeResponse.data.sick_days_remaining || 3
+              });
+              return;
+            }
+          } catch (elevatedError) {
+            console.warn('[WARN] Could not fetch elevated employee data, falling back to basic data:', elevatedError.message);
+            // Continue to set basic user data
+          }
+        }
+        
+        // For non-elevated users or if elevated fetch failed, try to fetch just the leave balance
+        try {
+          console.log('[DEBUG] Trying to fetch leave balance for the current user');
+          const leaveResponse = await apiClient.get('/me/leave-balance');
+          if (leaveResponse.data) {
+            console.log('[DEBUG] Successfully fetched leave balance:', leaveResponse.data);
+            leaveBalanceData = {
+              current_leave_balance: parseFloat(leaveResponse.data.current_leave_balance) || 0,
+              sick_days_used: parseInt(leaveResponse.data.sick_days_used) || 0,
+              sick_days_remaining: 3 - (parseInt(leaveResponse.data.sick_days_used) || 0)
+            };
+          }
+        } catch (leaveError) {
+          console.warn('[WARN] Could not fetch leave balance, using default values:', leaveError.message);
+          if (leaveError.response) {
+            console.warn('Leave balance error response:', {
+              status: leaveError.response.status,
+              data: leaveError.response.data
+            });
+          }
+        }
+        
+        // For non-elevated users or if all else fails, use basic user data with any leave balance we could get
+        console.log('[DEBUG] Using basic user data with leave balance');
+        setCurrentEmployee({
+          id: userResponse.data.id || null,
+          full_name: userResponse.data.name || 'Employee User',
+          email: userEmail,
+          department: userResponse.data.department || 'N/A',
+          position: userResponse.data.role || 'Employee',
+          current_leave_balance: leaveBalanceData.current_leave_balance,
+          sick_days_used: leaveBalanceData.sick_days_used,
+          sick_days_remaining: leaveBalanceData.sick_days_remaining,
+          ...(userResponse.data.employee_data || {})
+        });
+      } catch (meError) {
+        console.error('[ERROR] Failed to fetch user data:', meError.message);
+        if (meError.response) {
+          console.error('Response error:', {
+            status: meError.response.status,
+            statusText: meError.response.statusText,
+            data: meError.response.data
+          });
+        }
+        throw meError;
+      }
+      
     } catch (error) {
-      console.error('Error fetching employee data:', error);
+      console.error('Error in fetchCurrentEmployeeData:', error);
+      console.error('Response data:', error.response?.data);
+      console.error('Response status:', error.response?.status);
+      
+      // If we have a 401, the token might be invalid/expired
+      if (error.response?.status === 401) {
+        console.log('Authentication error, logging out...');
+        localStorage.removeItem('token');
+        window.location.href = '/login';
+        return;
+      }
+      
+      // Set a default employee object to prevent UI errors
+      setCurrentEmployee({
+        id: null,
+        full_name: 'Unknown User',
+        email: '',
+        department: 'N/A',
+        position: 'Employee',
+        current_leave_balance: 0,
+        sick_days_used: 0,
+        sick_days_remaining: 3
+      });
     } finally {
       setLoading(false);
     }
@@ -1749,27 +2134,59 @@ const Dashboard = () => {
 
   const adjustLeaveBalance = async (employeeId, adjustment, reason) => {
     try {
-      const token = localStorage.getItem('token');
-      await axios.post(`${API}/leave/adjust/${employeeId}/body`, 
-        { adjustment, reason },
+      console.log('Adjusting leave balance for employee:', employeeId, 'Adjustment:', adjustment, 'Reason:', reason);
+      
+      // Convert adjustment to a number and validate
+      const adjustmentValue = parseFloat(adjustment);
+      if (isNaN(adjustmentValue)) {
+        console.error('Invalid adjustment value:', adjustment);
+        return { success: false, error: 'Please enter a valid number for the adjustment' };
+      }
+      
+      // Make the API call
+      const response = await apiClient.post(
+        `/leave/adjust/${employeeId}`,
         {
-          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+          adjustment: adjustmentValue,
+          reason: reason.trim()
         }
       );
       
-      fetchEmployees();
+      console.log('Leave balance adjusted successfully:', response.data);
       
-      if (selectedEmployee && selectedEmployee.id === employeeId) {
-        const updatedEmployee = await axios.get(`${API}/api/employees/${employeeId}`, {
-          headers: { Authorization: `Bearer ${token}` }
-        });
-        setSelectedEmployee(updatedEmployee.data);
-      }
-      
+      // Show success message
       alert('Leave balance adjusted successfully!');
+      return { success: true, data: response.data };
     } catch (error) {
       console.error('Error adjusting leave balance:', error);
-      alert('Error adjusting leave balance: ' + (error.response?.data?.detail || 'Unknown error'));
+      let errorMessage = 'Failed to adjust leave balance';
+      
+      if (error.response) {
+        // The request was made and the server responded with a status code
+        // that falls out of the range of 2xx
+        console.error('Error response data:', error.response.data);
+        console.error('Error status:', error.response.status);
+        console.error('Error headers:', error.response.headers);
+        
+        if (error.response.status === 422) {
+          errorMessage = 'Validation error: ' + (error.response.data.detail || 'Invalid request format');
+        } else if (error.response.data && error.response.data.detail) {
+          errorMessage = error.response.data.detail;
+        } else if (error.response.data && error.response.data.message) {
+          errorMessage = error.response.data.message;
+        }
+      } else if (error.request) {
+        // The request was made but no response was received
+        console.error('No response received:', error.request);
+        errorMessage = 'No response from server';
+      } else {
+        // Something happened in setting up the request that triggered an Error
+        console.error('Error message:', error.message);
+        errorMessage = error.message || 'An unknown error occurred';
+      }
+      
+      alert(`Error: ${errorMessage}`);
+      throw error; // Re-throw to allow handling in the calling function
     }
   };
 
@@ -1833,7 +2250,7 @@ const Dashboard = () => {
           <div className="space-y-6">
             <div className="flex justify-between items-center">
               <h2 className="text-2xl font-bold text-gray-800">Dashboard</h2>
-              <LeaveBalanceCard />
+              {currentEmployee && <LeaveBalanceCard currentEmployee={currentEmployee} />}
             </div>
             
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
@@ -2175,7 +2592,7 @@ const AddEmployeeForm = ({ onClose, onSuccess }) => {
 
     try {
       const token = localStorage.getItem('token');
-      await axios.post(`${API}/api/employees`, formData, {
+      await apiClient.post('/employees', formData, {
         headers: { Authorization: `Bearer ${token}` }
       });
       
