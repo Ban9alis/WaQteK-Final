@@ -798,10 +798,54 @@ async def update_leave_request(
         "comments": update_data.comments
     }
     
-    await db.leave_requests.update_one(
+    # If approving the request, update the employee's leave balance
+    if update_data.status == LeaveStatus.APPROVED and request.get("status") != LeaveStatus.APPROVED:
+        # Calculate the number of days between start and end date
+        start_date = request.get("start_date")
+        end_date = request.get("end_date")
+        if isinstance(start_date, str):
+            start_date = datetime.fromisoformat(start_date)
+        if isinstance(end_date, str):
+            end_date = datetime.fromisoformat(end_date)
+        
+        days_requested = (end_date - start_date).days + 1  # +1 to include both start and end dates
+        
+        # Get the employee's current balance
+        employee = await db.employees.find_one({"id": request.get("employee_id")})
+        if employee:
+            current_balance = employee.get("current_leave_balance", 0)
+            
+            # Update the employee's leave balance
+            new_balance = current_balance - days_requested
+            await db.employees.update_one(
+                {"id": request.get("employee_id")},
+                {"$set": {"current_leave_balance": new_balance}}
+            )
+            
+            # Log the adjustment
+            await db.leave_adjustments.insert_one({
+                "id": str(uuid.uuid4()),
+                "employee_id": request.get("employee_id"),
+                "adjustment_amount": -days_requested,
+                "reason": f"Leave request {request_id} approved",
+                "adjusted_by": current_user.id,
+                "created_at": datetime.utcnow()
+            })
+    
+    # Update the leave request with the new status and other values
+    update_result = await db.leave_requests.update_one(
         {"id": request_id},
-        {"$set": update_values}
+        {"$set": {
+            "status": update_data.status,
+            "reviewed_by": current_user.id,
+            "reviewed_at": datetime.utcnow(),
+            "comments": update_data.comments
+        }}
     )
+    
+    # If no documents were updated, the request might not exist
+    if update_result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Leave request not found")
     
     # Log the action
     await log_audit(

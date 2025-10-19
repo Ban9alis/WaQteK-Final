@@ -8,7 +8,7 @@ const API_BASE_URL = process.env.REACT_APP_BACKEND_URL || 'http://localhost:8000
 
 // Create a single axios instance for all API calls
 const apiClient = axios.create({
-  baseURL: API_BASE_URL,
+  baseURL: `${API_BASE_URL}/api`,
   timeout: 10000,
   headers: {
     'Content-Type': 'application/json',
@@ -16,22 +16,12 @@ const apiClient = axios.create({
   }
 });
 
-// Request interceptor to add /api prefix to all API requests except auth
+// Add auth token to all requests
 apiClient.interceptors.request.use(config => {
-  // Skip adding /api prefix for auth endpoints
-  if (!config.url.startsWith('/auth/')) {
-    config.url = `/api${config.url.startsWith('/') ? '' : '/'}${config.url}`;
-  }
-  // Add auth token if available
   const token = localStorage.getItem('token');
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;
   }
-  return config;
-});
-
-// Request logger for API client
-apiClient.interceptors.request.use(config => {
   console.log(`[API] ${config.method.toUpperCase()} ${config.url}`);
   return config;
 });
@@ -1106,7 +1096,40 @@ const LeaveChatbot = ({ isOpen, onClose, token }) => {
 };
 
 // Leave Management Component
-const LeaveManagementContent = ({ employees, onAdjustLeave }) => {
+const LeaveManagementContent = ({ employees: initialEmployees, onAdjustLeave }) => {
+  const [employees, setEmployees] = useState(initialEmployees);
+  const [isLoading, setIsLoading] = useState(false);
+  
+  // Update local employees state when initialEmployees prop changes
+  useEffect(() => {
+    setEmployees(initialEmployees);
+  }, [initialEmployees]);
+  
+  // Handle leave adjustment
+  const handleAdjustLeave = async (employeeId, adjustment, reason) => {
+    if (!onAdjustLeave) return;
+    
+    setIsLoading(true);
+    try {
+      await onAdjustLeave(employeeId, adjustment, reason);
+      
+      // Update the local employees state to reflect the change
+      setEmployees(prevEmployees => 
+        prevEmployees.map(emp => 
+          emp.id === employeeId 
+            ? { 
+                ...emp, 
+                current_leave_balance: emp.current_leave_balance + parseFloat(adjustment) 
+              } 
+            : emp
+        )
+      );
+    } catch (error) {
+      console.error('Error in handleAdjustLeave:', error);
+    } finally {
+      setIsLoading(false);
+    }
+  };
   const [selectedEmployee, setSelectedEmployee] = useState(null);
   const [adjustmentHistory, setAdjustmentHistory] = useState([]);
   const [searchTerm, setSearchTerm] = useState('');
@@ -1244,9 +1267,9 @@ const LeaveManagementContent = ({ employees, onAdjustLeave }) => {
                     {employee.department}
                   </td>
                   <td className="px-6 py-4 whitespace-nowrap">
-                    <span className="text-lg font-semibold text-blue-600">
-                      {employee.current_leave_balance} days
-                    </span>
+                    <p className="text-3xl font-bold text-gray-800">
+                    {employee.current_leave_balance.toFixed(1)} days
+                  </p>  
                   </td>
                   <td className="px-6 py-4 whitespace-nowrap">
                     <div className="flex items-center">
@@ -1841,31 +1864,6 @@ const Dashboard = () => {
     }
   }, [user.role]);
 
-  const fetchEmployees = async () => {
-    try {
-      const token = localStorage.getItem('token');
-      console.log('Fetching employees from: /employees');
-      const response = await apiClient.get('/employees', {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      console.log('Employees data:', response.data);
-      setEmployees(response.data);
-      
-      // In a real app, you would fetch pending requests from your API
-      // For now, we'll use mock data
-      fetchPendingRequests();
-    } catch (error) {
-      console.error('Error fetching employees:', error);
-      if (error.response) {
-        console.error('Response data:', error.response.data);
-        console.error('Response status:', error.response.status);
-        console.error('Response headers:', error.response.headers);
-      }
-    } finally {
-      setLoading(false);
-    }
-  };
-  
   const fetchPendingRequests = async () => {
     try {
       const token = localStorage.getItem('token');
@@ -1889,8 +1887,38 @@ const Dashboard = () => {
       }));
       
       setPendingRequests(formattedRequests);
+      return formattedRequests;
     } catch (error) {
       console.error('Error fetching pending requests:', error);
+      if (error.response) {
+        console.error('Response data:', error.response.data);
+        console.error('Response status:', error.response.status);
+      }
+      setPendingRequests([]);
+      return [];
+    }
+  };
+
+  const fetchEmployees = async () => {
+    try {
+      const token = localStorage.getItem('token');
+      console.log('Fetching employees from: /employees');
+      const response = await apiClient.get('/employees', {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      console.log('Employees data:', response.data);
+      setEmployees(response.data);
+      
+      // Fetch pending requests
+      await fetchPendingRequests();
+    } catch (error) {
+      console.error('Error fetching employees:', error);
+      if (error.response) {
+        console.error('Response data:', error.response.data);
+        console.error('Response status:', error.response.status);
+      }
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -1906,9 +1934,11 @@ const Dashboard = () => {
       console.log('Approving request:', requestId);
       const url = `/leave-requests/${requestId}`;
       console.log('Sending to:', url);
-      console.log('With token:', token ? 'Token exists' : 'No token found');
       
-      // Update the leave request status using the configured apiClient
+      // Show loading state
+      setLoading(true);
+      
+      // Update the leave request status
       const response = await apiClient.put(
         url,
         { 
@@ -1925,13 +1955,21 @@ const Dashboard = () => {
       
       console.log('Approve response:', response);
       
-      // Update local state
+      // Update the UI immediately
       setPendingRequests(prev => prev.filter(req => req.id !== requestId));
-      alert(response.data.message || 'Leave request approved successfully!');
+      
+      // Refresh data in the background
+      Promise.all([
+        fetchEmployees(),
+        currentEmployee ? fetchCurrentEmployeeData() : Promise.resolve()
+      ]).catch(console.error);
+      
+      alert('Leave request approved successfully!');
     } catch (error) {
       console.error('Error approving request:', error);
-      console.error('Error response:', error.response?.data);
       alert(`Failed to approve leave request: ${error.response?.data?.detail || error.message}`);
+    } finally {
+      setLoading(false);
     }
   };
   
@@ -1949,10 +1987,11 @@ const Dashboard = () => {
       
       console.log('Rejecting request:', requestId);
       const url = `/leave-requests/${requestId}`;
-      console.log('Sending to:', url);
-      console.log('With token:', token ? 'Token exists' : 'No token found');
       
-      // Update the leave request status using the configured apiClient
+      // Show loading state
+      setLoading(true);
+      
+      // Update the leave request status
       const response = await apiClient.put(
         url,
         { 
@@ -1969,13 +2008,21 @@ const Dashboard = () => {
       
       console.log('Reject response:', response);
       
-      // Update local state
+      // Update the UI immediately
       setPendingRequests(prev => prev.filter(req => req.id !== requestId));
-      alert(response.data.message || 'Leave request rejected successfully!');
+      
+      // Refresh data in the background
+      Promise.all([
+        fetchEmployees(),
+        currentEmployee ? fetchCurrentEmployeeData() : Promise.resolve()
+      ]).catch(console.error);
+      
+      alert('Leave request rejected successfully!');
     } catch (error) {
       console.error('Error rejecting request:', error);
-      console.error('Error response:', error.response?.data);
       alert(`Failed to reject leave request: ${error.response?.data?.detail || error.message}`);
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -2148,29 +2195,43 @@ const Dashboard = () => {
         `/leave/adjust/${employeeId}`,
         {
           adjustment: adjustmentValue,
-          reason: reason.trim()
+          reason: reason
         }
       );
       
-      console.log('Leave balance adjusted successfully:', response.data);
+      console.log('Adjustment response:', response.data);
       
       // Show success message
-      alert('Leave balance adjusted successfully!');
+      alert(`Leave balance adjusted successfully! New balance: ${response.data.new_balance} days`);
+      
+      // Update the employees list with the new balance
+      setEmployees(prevEmployees => 
+        prevEmployees.map(emp => 
+          emp.id === employeeId 
+            ? { ...emp, current_leave_balance: response.data.new_balance }
+            : emp
+        )
+      );
+      
+      // Also update currentEmployee if it's the one being modified
+      if (currentEmployee?.id === employeeId) {
+        setCurrentEmployee(prev => ({
+          ...prev,
+          current_leave_balance: response.data.new_balance
+        }));
+      }
+      
       return { success: true, data: response.data };
     } catch (error) {
       console.error('Error adjusting leave balance:', error);
+      
       let errorMessage = 'Failed to adjust leave balance';
       
       if (error.response) {
         // The request was made and the server responded with a status code
         // that falls out of the range of 2xx
-        console.error('Error response data:', error.response.data);
-        console.error('Error status:', error.response.status);
-        console.error('Error headers:', error.response.headers);
-        
-        if (error.response.status === 422) {
-          errorMessage = 'Validation error: ' + (error.response.data.detail || 'Invalid request format');
-        } else if (error.response.data && error.response.data.detail) {
+        console.error('Response error:', error.response.data);
+        if (error.response.data && error.response.data.detail) {
           errorMessage = error.response.data.detail;
         } else if (error.response.data && error.response.data.message) {
           errorMessage = error.response.data.message;
@@ -2381,6 +2442,12 @@ const Dashboard = () => {
 const EmployeeProfileModal = ({ employee, onClose, onAdjustLeave, userRole }) => {
   const [reason, setReason] = useState('');
   const [customAmount, setCustomAmount] = useState('');
+  const [isLoading, setIsLoading] = useState(false);
+
+  // Initialize currentBalance when the employee prop changes
+  useEffect(() => {
+    setCurrentBalance(employee.current_leave_balance);
+  }, [employee]);
 
   // Add keyboard event listener for Escape key
   useEffect(() => {
@@ -2399,7 +2466,9 @@ const EmployeeProfileModal = ({ employee, onClose, onAdjustLeave, userRole }) =>
     };
   }, [onClose]);
 
-  const handleAdjustment = (adjustment) => {
+  const [currentBalance, setCurrentBalance] = useState(employee.current_leave_balance);
+
+  const handleAdjustment = async (adjustment) => {
     if (userRole !== 'hr' && userRole !== 'admin') {
       alert('Only HR personnel can adjust leave balances');
       return;
@@ -2410,9 +2479,25 @@ const EmployeeProfileModal = ({ employee, onClose, onAdjustLeave, userRole }) =>
       return;
     }
     
-    onAdjustLeave(employee.id, adjustment, reason);
-    setReason('');
-    setCustomAmount('');
+    setIsLoading(true);
+    try {
+      // Calculate the new balance immediately for instant UI update
+      const newBalance = currentBalance + parseFloat(adjustment);
+      setCurrentBalance(newBalance);
+      
+      // Call the API to update the balance
+      await onAdjustLeave(employee.id, adjustment, reason);
+      
+      setReason('');
+      setCustomAmount('');
+    } catch (error) {
+      // If there's an error, revert to the previous balance
+      setCurrentBalance(employee.current_leave_balance);
+      console.error('Error adjusting leave balance:', error);
+      alert('Failed to update leave balance. Please try again.');
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   const handleCustomAdjustment = () => {
@@ -2421,6 +2506,9 @@ const EmployeeProfileModal = ({ employee, onClose, onAdjustLeave, userRole }) =>
       alert('Please enter a valid amount');
       return;
     }
+    
+    // Update the balance immediately for the UI
+    setCurrentBalance(prev => prev + amount);
     if (Math.abs(amount) > 5) {
       alert('Adjustment amount cannot exceed 5 days');
       return;
@@ -2467,7 +2555,7 @@ const EmployeeProfileModal = ({ employee, onClose, onAdjustLeave, userRole }) =>
 
             <div className="bg-blue-50 rounded-lg p-6">
               <h3 className="text-xl font-semibold text-blue-800 mb-2">Current Leave Balance</h3>
-              <p className="text-4xl font-bold text-blue-600">{employee.current_leave_balance} days</p>
+              <p className="text-4xl font-bold text-blue-600">{currentBalance.toFixed(1)} days</p>
             </div>
 
             <div className="bg-green-50 rounded-lg p-4">
@@ -2500,30 +2588,34 @@ const EmployeeProfileModal = ({ employee, onClose, onAdjustLeave, userRole }) =>
                 <div className="space-y-4">
                   <div>
                     <p className="text-sm font-medium text-gray-700 mb-2">Quick Adjustments:</p>
-                    <div className="grid grid-cols-4 gap-3">
-                      <button
-                        onClick={() => handleAdjustment(1)}
-                        className="bg-green-500 text-white py-2 px-4 rounded-lg hover:bg-green-600 transition-colors font-medium"
-                      >
-                        +1 Day
-                      </button>
+                    <div className="flex space-x-2">
                       <button
                         onClick={() => handleAdjustment(0.5)}
-                        className="bg-green-400 text-white py-2 px-4 rounded-lg hover:bg-green-500 transition-colors font-medium"
+                        disabled={isLoading}
+                        className={`px-4 py-2 ${isLoading ? 'bg-gray-200 text-gray-500 cursor-not-allowed' : 'bg-green-100 text-green-700 hover:bg-green-200'} rounded-lg transition-colors`}
                       >
-                        +½ Day
+                        {isLoading ? 'Updating...' : '+0.5'}
+                      </button>
+                      <button
+                        onClick={() => handleAdjustment(1)}
+                        disabled={isLoading}
+                        className={`px-4 py-2 ${isLoading ? 'bg-gray-200 text-gray-500 cursor-not-allowed' : 'bg-green-100 text-green-700 hover:bg-green-200'} rounded-lg transition-colors`}
+                      >
+                        {isLoading ? 'Updating...' : '+1'}
                       </button>
                       <button
                         onClick={() => handleAdjustment(-0.5)}
-                        className="bg-red-400 text-white py-2 px-4 rounded-lg hover:bg-red-500 transition-colors font-medium"
+                        disabled={isLoading}
+                        className={`px-4 py-2 ${isLoading ? 'bg-gray-200 text-gray-500 cursor-not-allowed' : 'bg-red-100 text-red-700 hover:bg-red-200'} rounded-lg transition-colors`}
                       >
-                        -½ Day
+                        {isLoading ? 'Updating...' : '-0.5'}
                       </button>
                       <button
                         onClick={() => handleAdjustment(-1)}
-                        className="bg-red-500 text-white py-2 px-4 rounded-lg hover:bg-red-600 transition-colors font-medium"
+                        disabled={isLoading}
+                        className={`px-4 py-2 ${isLoading ? 'bg-gray-200 text-gray-500 cursor-not-allowed' : 'bg-red-100 text-red-700 hover:bg-red-200'} rounded-lg transition-colors`}
                       >
-                        -1 Day
+                        {isLoading ? 'Updating...' : '-1'}
                       </button>
                     </div>
                   </div>
